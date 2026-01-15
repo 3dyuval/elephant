@@ -2,9 +2,11 @@ package main
 
 import (
 	_ "embed"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -12,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"al.essio.dev/pkg/shellescape"
 	"github.com/abenz1267/elephant/v2/internal/comm/handlers"
@@ -22,25 +25,34 @@ import (
 )
 
 var (
-	Name       = "websearch"
-	NamePretty = "Websearch"
-	config     *Config
-	prefixes   = make(map[string]int)
-	h          = history.Load(Name)
+	Name              = "websearch"
+	NamePretty        = "Websearch"
+	config            *Config
+	prefixes          = make(map[string]int)
+	h                 = history.Load(Name)
+	httpClient        = &http.Client{Timeout: 2 * time.Second}
+	autocompleteCache = make(map[string]string)
 )
 
 //go:embed README.md
 var readme string
 
+type SearXNGConfig struct {
+	Enabled  bool   `koanf:"enabled" desc:"enable SearXNG autocomplete" default:"false"`
+	BaseURL  string `koanf:"base_url" desc:"SearXNG instance URL" default:"http://localhost:8855"`
+	MinChars int    `koanf:"min_chars" desc:"minimum characters before autocomplete" default:"2"`
+}
+
 type Config struct {
 	common.Config     `koanf:",squash"`
-	Engines           []Engine `koanf:"entries" desc:"entries" default:"google"`
-	History           bool     `koanf:"history" desc:"make use of history for sorting" default:"true"`
-	HistoryWhenEmpty  bool     `koanf:"history_when_empty" desc:"consider history when query is empty" default:"false"`
-	EnginesAsActions  bool     `koanf:"engines_as_actions" desc:"run engines as actions" default:"true"`
-	AlwaysShowDefault bool     `koanf:"always_show_default" desc:"always show the default search engine when queried" default:"true"`
-	TextPrefix        string   `koanf:"text_prefix" desc:"prefix for the entry text" default:"Search: "`
-	Command           string   `koanf:"command" desc:"default command to be executed. supports %VALUE%." default:"xdg-open"`
+	Engines           []Engine      `koanf:"entries" desc:"entries" default:"google"`
+	SearXNG           SearXNGConfig `koanf:"searxng" desc:"SearXNG autocomplete configuration"`
+	History           bool          `koanf:"history" desc:"make use of history for sorting" default:"true"`
+	HistoryWhenEmpty  bool          `koanf:"history_when_empty" desc:"consider history when query is empty" default:"false"`
+	EnginesAsActions  bool          `koanf:"engines_as_actions" desc:"run engines as actions" default:"true"`
+	AlwaysShowDefault bool          `koanf:"always_show_default" desc:"always show the default search engine when queried" default:"true"`
+	TextPrefix        string        `koanf:"text_prefix" desc:"prefix for the entry text" default:"Search: "`
+	Command           string        `koanf:"command" desc:"default command to be executed. supports %VALUE%." default:"xdg-open"`
 }
 
 type Engine struct {
@@ -56,6 +68,11 @@ func Setup() {
 		Config: common.Config{
 			Icon:     "applications-internet",
 			MinScore: 20,
+		},
+		SearXNG: SearXNGConfig{
+			Enabled:  false,
+			BaseURL:  "http://localhost:8855",
+			MinChars: 2,
 		},
 		History:           true,
 		HistoryWhenEmpty:  false,
@@ -189,6 +206,11 @@ func Activate(single bool, identifier, action string, query string, args string,
 			}
 		}
 
+		searchTerm := query
+		if suggestion, ok := autocompleteCache[identifier]; ok {
+			searchTerm = suggestion
+		}
+
 		if strings.Contains(q, "%CLIPBOARD%") {
 			clipboard := common.ClipboardText()
 
@@ -199,10 +221,10 @@ func Activate(single bool, identifier, action string, query string, args string,
 
 			q = strings.ReplaceAll(q, "%CLIPBOARD%", url.QueryEscape(clipboard))
 		} else {
-			q = strings.ReplaceAll(q, "%TERM%", url.QueryEscape(strings.TrimSpace(query)))
+			q = strings.ReplaceAll(q, "%TERM%", url.QueryEscape(strings.TrimSpace(searchTerm)))
 		}
 
-		run(query, identifier, q)
+		run(searchTerm, identifier, q)
 	}
 }
 
@@ -225,6 +247,43 @@ func run(query, identifier, q string) {
 	if config.History {
 		h.Save(query, identifier)
 	}
+}
+
+func fetchSearXNGAutocomplete(query string) []string {
+	if !config.SearXNG.Enabled || len(query) < config.SearXNG.MinChars {
+		return nil
+	}
+
+	resp, err := httpClient.Get(fmt.Sprintf("%s/autocompleter?q=%s", config.SearXNG.BaseURL, url.QueryEscape(query)))
+	if err != nil {
+		slog.Error(Name, "autocomplete", err)
+		return nil
+	}
+	defer resp.Body.Close()
+
+	var result []interface{}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		slog.Error(Name, "autocomplete_decode", err)
+		return nil
+	}
+
+	if len(result) < 2 {
+		return nil
+	}
+
+	suggestionsRaw, ok := result[1].([]interface{})
+	if !ok {
+		return nil
+	}
+
+	suggestions := make([]string, 0, len(suggestionsRaw))
+	for _, s := range suggestionsRaw {
+		if text, ok := s.(string); ok {
+			suggestions = append(suggestions, text)
+		}
+	}
+
+	return suggestions
 }
 
 func Query(conn net.Conn, query string, single bool, exact bool, _ uint8) []*pb.QueryResponse_Item {
@@ -259,11 +318,34 @@ func Query(conn net.Conn, query string, single bool, exact bool, _ uint8) []*pb.
 	}
 
 	if !isURL {
+		suggestions := fetchSearXNGAutocomplete(query)
+
 		if config.EnginesAsActions {
 			a := []string{}
 
 			for _, v := range config.Engines {
 				a = append(a, v.Name)
+			}
+
+			if len(suggestions) > 0 {
+				for k := range autocompleteCache {
+					delete(autocompleteCache, k)
+				}
+				for i, suggestion := range suggestions {
+					id := fmt.Sprintf("ac_%d", i)
+					autocompleteCache[id] = suggestion
+					e := &pb.QueryResponse_Item{
+						Identifier: id,
+						Text:       suggestion,
+						Subtext:    "search suggestion",
+						Actions:    a,
+						Icon:       Icon(),
+						Provider:   Name,
+						Score:      int32(100 - i),
+						Type:       0,
+					}
+					entries = append(entries, e)
+				}
 			}
 
 			e := &pb.QueryResponse_Item{
